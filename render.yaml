@@ -8,6 +8,8 @@ services:
     envVars:
       - key: BOT_TOKEN
         sync: false
+      - key: EXTRA_BOT_TOKENS
+        sync: false
       - key: ADMIN_IDS
         sync: false
       - key: DEFAULT_CHANNEL_ID
