@@ -22,6 +22,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     CallbackQuery,
+    Chat,
     ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -57,15 +58,19 @@ DB_PATH = "positive_reactions.db"
 logging.basicConfig(level=logging.INFO)
 router = Router()
 
-# Faol botlar va ularning @username ro'yxati
 extra_bots: list[Bot] = []
 all_bot_usernames: list[str] = []
+history_in_progress: set[int] = set()
 
 
 class AdminStates(StatesGroup):
     waiting_broadcast = State()
     waiting_channel_id = State()
     waiting_channel_url = State()
+
+
+class UserStates(StatesGroup):
+    waiting_sync_chat = State()
 
 
 def init_db():
@@ -151,13 +156,19 @@ def save_user(user_id: int, full_name: str, username: str | None):
         """, (user_id, full_name, username, datetime.now(UZ_TZ).isoformat()))
 
 
+def chat_exists(chat_id: int) -> bool:
+    with sqlite3.connect(DB_PATH, timeout=15) as conn:
+        row = conn.execute("SELECT 1 FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
+        return bool(row)
+
+
 def save_chat(chat_id: int, owner_id: int, title: str, chat_type: str):
     with sqlite3.connect(DB_PATH, timeout=15) as conn:
         conn.execute("""
             INSERT INTO chats (chat_id, owner_id, title, chat_type, added_at)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(chat_id) DO UPDATE SET
-                owner_id=excluded.owner_id,
+                owner_id=CASE WHEN excluded.owner_id > 0 THEN excluded.owner_id ELSE chats.owner_id END,
                 title=excluded.title
         """, (chat_id, owner_id, title, chat_type, datetime.now(UZ_TZ).isoformat()))
 
@@ -186,11 +197,51 @@ def log_reaction(chat_id: int, message_id: int, emoji: str):
         )
 
 
+async def ensure_chat_registered(bot: Bot, chat: Chat, fallback_owner_id: int | None = None):
+    if chat_exists(chat.id):
+        return
+
+    owner_id = 0
+    try:
+        admins = await bot.get_chat_administrators(chat.id)
+        for adm in admins:
+            if adm.status == "creator" and adm.user and not adm.user.is_bot:
+                owner_id = adm.user.id
+                break
+        if owner_id == 0:
+            for adm in admins:
+                if adm.user and not adm.user.is_bot:
+                    owner_id = adm.user.id
+                    break
+    except Exception as e:
+        logging.debug(f"Adminlarni olishda xato ({chat.id}): {e}")
+
+    if owner_id == 0 and fallback_owner_id:
+        owner_id = fallback_owner_id
+    if owner_id == 0 and ENV_ADMIN_IDS:
+        owner_id = next(iter(ENV_ADMIN_IDS))
+    if owner_id == 0:
+        saved_adm = get_setting("owner_admin_id")
+        if saved_adm.isdigit():
+            owner_id = int(saved_adm)
+
+    save_chat(chat.id, owner_id, chat.title or "Nomsiz", chat.type)
+    logging.info(f"Chat avtomatik bazaga tiklandi: {chat.title} ({chat.id}), owner={owner_id}")
+
+
 def get_owner_report(owner_id: int, date_str: str) -> str:
     with sqlite3.connect(DB_PATH, timeout=15) as conn:
-        chats = conn.execute("SELECT chat_id, title FROM chats WHERE owner_id = ?", (owner_id,)).fetchall()
+        if is_admin(owner_id):
+            chats = conn.execute("SELECT chat_id, title FROM chats").fetchall()
+        else:
+            chats = conn.execute("SELECT chat_id, title FROM chats WHERE owner_id = ?", (owner_id,)).fetchall()
+
         if not chats:
-            return "Hozircha sizga ulangan kanal yoki guruhlar yo'q."
+            return (
+                "Hozircha sizga ulangan kanal yoki guruhlar topilmadi.\n\n"
+                "Agar botni avval qo'shgan bo'lsangiz, <b>\U0001F504 Avval qo'shilgan kanalni tiklash</b> "
+                "tugmasini bosing yoki kanalingizga 1 ta yangi post tashlang."
+            )
 
         lines = [f"\U0001F4CA <b>Kunlik hisobot ({date_str})</b>\n"]
         grand_total = 0
@@ -282,6 +333,7 @@ def main_menu_keyboard(bot_username: str) -> InlineKeyboardMarkup:
                 callback_data="connect_all_group",
             )
         ])
+    rows.append([InlineKeyboardButton(text="\U0001F504 Avval qo'shilgan kanalni tiklash", callback_data="sync_old_chat")])
     rows.append([InlineKeyboardButton(text="\U0001F4CA Bugungi hisobot", callback_data="show_report")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -312,9 +364,9 @@ def admin_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def cancel_keyboard() -> InlineKeyboardMarkup:
+def cancel_keyboard(cb_data: str = "adm_cancel") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="\u274C Bekor qilish", callback_data="adm_cancel")]
+        [InlineKeyboardButton(text="\u274C Bekor qilish", callback_data=cb_data)]
     ])
 
 
@@ -349,7 +401,6 @@ async def _single_react(bot_instance: Bot, chat_id: int, message_id: int, emoji:
 async def react_to_message(main_bot: Bot, chat_id: int, message_id: int):
     all_bots = [main_bot, *extra_bots]
     chosen_emojis = random.sample(POSITIVE_EMOJIS, k=min(len(all_bots), len(POSITIVE_EMOJIS)))
-    # Barcha 10 ta bot bir vaqtda parallel reaksiya bosadi!
     await asyncio.gather(
         *(_single_react(b, chat_id, message_id, em) for b, em in zip(all_bots, chosen_emojis)),
         return_exceptions=True,
@@ -357,18 +408,22 @@ async def react_to_message(main_bot: Bot, chat_id: int, message_id: int):
 
 
 async def process_previous_messages(bot: Bot, chat_id: int, latest_msg_id: int):
-    if is_history_done(chat_id):
+    if chat_id in history_in_progress or is_history_done(chat_id):
         return
+    history_in_progress.add(chat_id)
     mark_history_done(chat_id)
-
-    start_id = max(1, latest_msg_id - HISTORY_COUNT)
-    for mid in range(start_id, latest_msg_id):
-        await react_to_message(bot, chat_id, mid)
-        await asyncio.sleep(0.4)
+    try:
+        start_id = max(1, latest_msg_id - HISTORY_COUNT)
+        for mid in range(start_id, latest_msg_id):
+            await react_to_message(bot, chat_id, mid)
+            await asyncio.sleep(0.4)
+    finally:
+        history_in_progress.discard(chat_id)
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message, bot: Bot):
+async def cmd_start(message: Message, bot: Bot, state: FSMContext):
+    await state.clear()
     user = message.from_user
     save_user(user.id, user.full_name, user.username)
 
@@ -406,13 +461,95 @@ async def cb_check_sub(callback: CallbackQuery, bot: Bot):
 
 
 @router.callback_query(F.data == "back_main")
-async def cb_back_main(callback: CallbackQuery, bot: Bot):
+async def cb_back_main(callback: CallbackQuery, bot: Bot, state: FSMContext):
+    await state.clear()
     me = await bot.get_me()
     await callback.message.edit_text(
         "\U0001F3E0 Asosiy menyu — kerakli bo'limni tanlang:",
         reply_markup=main_menu_keyboard(me.username),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data == "sync_old_chat")
+async def cb_sync_old_chat(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(UserStates.waiting_sync_chat)
+    await callback.message.edit_text(
+        "\U0001F504 <b>Avval qo'shilgan kanal yoki guruhni tiklash</b>\n\n"
+        "Bot admin qilingan kanalingizdan istalgan <b>1 ta postni shu yerga Forward (uzatish)</b> qiling "
+        "yoki kanal/guruh <code>@username</code> ini yuboring:",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard("back_main"),
+    )
+    await callback.answer()
+
+
+@router.message(UserStates.waiting_sync_chat, F.chat.type == "private")
+async def process_sync_chat(message: Message, bot: Bot, state: FSMContext):
+    target_chat = None
+    forwarded_msg_id = None
+
+    origin = getattr(message, "forward_origin", None)
+    if origin and getattr(origin, "type", None) == "channel":
+        target_chat = origin.chat
+        forwarded_msg_id = origin.message_id
+    elif origin and getattr(origin, "type", None) == "chat":
+        target_chat = origin.sender_chat
+    elif message.text:
+        ref = message.text.strip()
+        try:
+            target_chat = await bot.get_chat(ref)
+        except Exception:
+            await message.answer(
+                "\u274C Kanal topilmadi. Bot admin bo'lgan kanaldan 1 ta postni <b>Forward</b> qiling "
+                "yoki to'g'ri <code>@username</code> yuboring:",
+                parse_mode="HTML",
+                reply_markup=cancel_keyboard("back_main"),
+            )
+            return
+
+    if not target_chat:
+        await message.answer(
+            "\u274C Kanal aniqlanmadi. Kanaldan 1 ta postni Forward qiling yoki <code>@username</code> yuboring:",
+            parse_mode="HTML",
+            reply_markup=cancel_keyboard("back_main"),
+        )
+        return
+
+    try:
+        me = await bot.get_me()
+        member = await bot.get_chat_member(target_chat.id, me.id)
+        if member.status not in ("administrator", "member", "creator"):
+            await message.answer("\u274C Bot hali bu kanal/guruhga qo'shilmagan!")
+            return
+    except Exception:
+        await message.answer(
+            "\u274C Bot bu kanalda admin emas. Avval botni kanalga admin qilib qo'shing.",
+            reply_markup=cancel_keyboard("back_main"),
+        )
+        return
+
+    save_chat(target_chat.id, message.from_user.id, target_chat.title or "Nomsiz", target_chat.type)
+    await state.clear()
+
+    me = await bot.get_me()
+    await message.answer(
+        f"\u2705 <b>{target_chat.title}</b> muvaffaqiyatli tiklandi!\n"
+        f"Oldingi {HISTORY_COUNT} ta xabarga reaksiyalar bosilmoqda va endi hisobotda ko'rinadi.",
+        parse_mode="HTML",
+        reply_markup=main_menu_keyboard(me.username),
+    )
+
+    if forwarded_msg_id:
+        asyncio.create_task(process_previous_messages(bot, target_chat.id, forwarded_msg_id + 1))
+    else:
+        try:
+            probe = await bot.send_message(target_chat.id, "\u2728", disable_notification=True)
+            latest_id = probe.message_id
+            await bot.delete_message(target_chat.id, latest_id)
+            asyncio.create_task(process_previous_messages(bot, target_chat.id, latest_id))
+        except Exception:
+            pass
 
 
 @router.callback_query(F.data.in_({"connect_all_channel", "connect_all_group"}))
@@ -615,6 +752,7 @@ async def on_bot_removed(event: ChatMemberUpdated):
 
 @router.channel_post()
 async def on_channel_post(message: Message, bot: Bot):
+    await ensure_chat_registered(bot, message.chat)
     if not is_history_done(message.chat.id):
         asyncio.create_task(process_previous_messages(bot, message.chat.id, message.message_id))
     await react_to_message(bot, message.chat.id, message.message_id)
@@ -622,6 +760,8 @@ async def on_channel_post(message: Message, bot: Bot):
 
 @router.message(F.chat.type.in_({"group", "supergroup"}))
 async def on_group_message(message: Message, bot: Bot):
+    fallback = message.from_user.id if message.from_user and not message.from_user.is_bot else None
+    await ensure_chat_registered(bot, message.chat, fallback_owner_id=fallback)
     if not is_history_done(message.chat.id):
         asyncio.create_task(process_previous_messages(bot, message.chat.id, message.message_id))
     await react_to_message(bot, message.chat.id, message.message_id)
@@ -636,7 +776,7 @@ async def daily_report_scheduler(bot: Bot):
             if now.hour == REPORT_HOUR_UZ and get_setting("last_report_date") != today_str:
                 set_setting("last_report_date", today_str)
                 with sqlite3.connect(DB_PATH, timeout=15) as conn:
-                    owners = conn.execute("SELECT DISTINCT owner_id FROM chats").fetchall()
+                    owners = conn.execute("SELECT DISTINCT owner_id FROM chats WHERE owner_id > 0").fetchall()
 
                 for (owner_id,) in owners:
                     try:
