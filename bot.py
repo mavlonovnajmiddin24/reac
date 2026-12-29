@@ -945,9 +945,14 @@ async def daily_report_scheduler(bot: Bot):
         await asyncio.sleep(60)
 
 
+async def health_handler(request):
+    return web.Response(text="Bot ishlayapti!")
+
+
 async def start_health_server():
     app = web.Application()
-    app.router.add_get("/", lambda request: web.Response(text="Bot ishlayapti!"))
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.getenv("PORT", "10000"))
@@ -955,6 +960,24 @@ async def start_health_server():
     await site.start()
     logging.info(f"Health server {port}-portda ishga tushdi.")
     return runner
+
+
+async def self_ping_loop():
+    from aiohttp import ClientSession, ClientTimeout
+
+    base_url = os.getenv("RENDER_EXTERNAL_URL", "https://reac-bot-315.onrender.com").rstrip("/")
+    url = f"{base_url}/health"
+    timeout = ClientTimeout(total=15)
+    while True:
+        await asyncio.sleep(240)
+        try:
+            async with ClientSession(timeout=timeout) as session:
+                async with session.get(url) as resp:
+                    logging.debug(f"Self-ping OK: {resp.status}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logging.debug(f"Self-ping xato: {e}")
 
 
 async def main():
@@ -984,15 +1007,27 @@ async def main():
     dp.include_router(router)
 
     health_runner = None
+    ping_task = None
     if os.getenv("PORT"):
         health_runner = await start_health_server()
+        ping_task = asyncio.create_task(self_ping_loop())
 
     scheduler_task = asyncio.create_task(daily_report_scheduler(bot))
     try:
-        await bot.delete_webhook(drop_pending_updates=True)
-        await dp.start_polling(bot)
+        while True:
+            try:
+                await bot.delete_webhook(drop_pending_updates=True)
+                await dp.start_polling(bot)
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logging.error(f"Polling xatosi, 5 soniyadan keyin qayta ulaniladi: {e}")
+                await asyncio.sleep(5)
     finally:
         scheduler_task.cancel()
+        if ping_task:
+            ping_task.cancel()
         if health_runner:
             await health_runner.cleanup()
         await bot.session.close()
