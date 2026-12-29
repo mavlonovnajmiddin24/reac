@@ -1,0 +1,13 @@
+name: Keep Render Bot Alive 24/7
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render Bot
+        run: curl -fsS --max-time 30 "https://reac-bot-315.onrender.com" || true
