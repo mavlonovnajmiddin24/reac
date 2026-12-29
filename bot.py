@@ -46,11 +46,23 @@ DEFAULT_CHANNEL_ID = os.getenv("DEFAULT_CHANNEL_ID", "").strip()
 DEFAULT_CHANNEL_URL = os.getenv("DEFAULT_CHANNEL_URL", "").strip()
 
 HISTORY_COUNT = 15
+DAILY_LIMIT_PER_BOT = 15
 REPORT_HOUR_UZ = 21
 POSITIVE_EMOJIS = [
     "\U0001F970", "\U0001F44F", "\U0001F44D", "\U0001F929", "\U0001F389",
     "\U0001F525", "\u2764", "\U0001F601", "\U0001F64F", "\U0001F4AF"
 ]
+
+MODE_MAP = {
+    "thumbs": ("fixed:\U0001F44D", "\U0001F44D (10 ta bir xil)"),
+    "fire": ("fixed:\U0001F525", "\U0001F525 (10 ta bir xil)"),
+    "heart": ("fixed:\u2764", "\u2764 (10 ta bir xil)"),
+    "clap": ("fixed:\U0001F44F", "\U0001F44F (10 ta bir xil)"),
+    "love": ("fixed:\U0001F970", "\U0001F970 (10 ta bir xil)"),
+    "party": ("fixed:\U0001F389", "\U0001F389 (10 ta bir xil)"),
+    "samerand": ("same_random", "\U0001F3B2 Har postga 1 xil tasodifiy (10 ta)"),
+    "mixed": ("mixed", "\U0001F308 10 xil aralash (1 tadan)"),
+}
 
 UZ_TZ = timezone(timedelta(hours=5))
 DB_PATH = "positive_reactions.db"
@@ -60,7 +72,9 @@ router = Router()
 
 extra_bots: list[Bot] = []
 all_bot_usernames: list[str] = []
+bot_username_by_id: dict[int, str] = {}
 history_in_progress: set[int] = set()
+chat_locks: dict[int, asyncio.Lock] = {}
 
 
 class AdminStates(StatesGroup):
@@ -71,6 +85,14 @@ class AdminStates(StatesGroup):
 
 class UserStates(StatesGroup):
     waiting_sync_chat = State()
+
+
+def get_chat_lock(chat_id: int) -> asyncio.Lock:
+    lock = chat_locks.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        chat_locks[chat_id] = lock
+    return lock
 
 
 def init_db():
@@ -99,9 +121,15 @@ def init_db():
                 chat_id INTEGER NOT NULL,
                 message_id INTEGER NOT NULL,
                 emoji TEXT NOT NULL,
-                log_date TEXT NOT NULL
+                log_date TEXT NOT NULL,
+                bot_id INTEGER DEFAULT 0
             )
         """)
+        try:
+            conn.execute("ALTER TABLE reaction_logs ADD COLUMN bot_id INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -112,6 +140,7 @@ def init_db():
             "req_channel_id": DEFAULT_CHANNEL_ID,
             "req_channel_url": DEFAULT_CHANNEL_URL,
             "req_sub_enabled": "1" if DEFAULT_CHANNEL_ID else "0",
+            "reaction_mode": "fixed:\U0001F44D",
         }
         for k, v in defaults.items():
             conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
@@ -130,6 +159,14 @@ def get_setting(key: str, default: str = "") -> str:
 def set_setting(key: str, value: str):
     with sqlite3.connect(DB_PATH, timeout=15) as conn:
         conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+
+
+def get_mode_label() -> str:
+    val = get_setting("reaction_mode", "fixed:\U0001F44D")
+    for _, (m_val, label) in MODE_MAP.items():
+        if m_val == val:
+            return label
+    return val
 
 
 def is_admin(user_id: int) -> bool:
@@ -189,11 +226,20 @@ def mark_history_done(chat_id: int):
         conn.execute("UPDATE chats SET history_done = 1 WHERE chat_id = ?", (chat_id,))
 
 
-def log_reaction(chat_id: int, message_id: int, emoji: str):
+def get_bot_daily_count(chat_id: int, bot_id: int) -> int:
+    with sqlite3.connect(DB_PATH, timeout=15) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM reaction_logs WHERE chat_id = ? AND bot_id = ? AND log_date = ?",
+            (chat_id, bot_id, today_uz()),
+        ).fetchone()
+        return row[0] if row else 0
+
+
+def log_reaction(chat_id: int, message_id: int, emoji: str, bot_id: int):
     with sqlite3.connect(DB_PATH, timeout=15) as conn:
         conn.execute(
-            "INSERT INTO reaction_logs (chat_id, message_id, emoji, log_date) VALUES (?, ?, ?, ?)",
-            (chat_id, message_id, emoji, today_uz()),
+            "INSERT INTO reaction_logs (chat_id, message_id, emoji, log_date, bot_id) VALUES (?, ?, ?, ?, ?)",
+            (chat_id, message_id, emoji, today_uz(), bot_id),
         )
 
 
@@ -226,10 +272,29 @@ async def ensure_chat_registered(bot: Bot, chat: Chat, fallback_owner_id: int | 
             owner_id = int(saved_adm)
 
     save_chat(chat.id, owner_id, chat.title or "Nomsiz", chat.type)
-    logging.info(f"Chat avtomatik bazaga tiklandi: {chat.title} ({chat.id}), owner={owner_id}")
+
+
+async def check_connected_bots(main_bot: Bot, chat_id: int, chat_type: str) -> tuple[list[str], list[str]]:
+    connected = []
+    missing = []
+    allowed_statuses = ("administrator", "creator") if chat_type == "channel" else ("administrator", "creator", "member")
+    for b in [main_bot, *extra_bots]:
+        uname = bot_username_by_id.get(b.id, str(b.id))
+        try:
+            member = await main_bot.get_chat_member(chat_id, b.id)
+            if member.status in allowed_statuses:
+                connected.append(uname)
+            else:
+                missing.append(uname)
+        except Exception:
+            missing.append(uname)
+    return connected, missing
 
 
 def get_owner_report(owner_id: int, date_str: str) -> str:
+    total_bots = 1 + len(extra_bots)
+    daily_cap = total_bots * DAILY_LIMIT_PER_BOT
+
     with sqlite3.connect(DB_PATH, timeout=15) as conn:
         if is_admin(owner_id):
             chats = conn.execute("SELECT chat_id, title FROM chats").fetchall()
@@ -262,17 +327,19 @@ def get_owner_report(owner_id: int, date_str: str) -> str:
 
             lines.append(
                 f"\U0001F4CC <b>{title}</b>\n"
-                f"   - Qamralgan xabarlar: {msg_count} ta\n"
-                f"   - Jami reaksiyalar: {total_chat} ta\n"
+                f"   - Qamralgan xabarlar: {msg_count} / {DAILY_LIMIT_PER_BOT} ta\n"
+                f"   - Bugungi reaksiyalar: {total_chat} / {daily_cap} ta\n"
                 f"   - Tarkibi: {details}\n"
             )
 
-        lines.append(f"\u2705 <b>Umumiy jami:</b> {grand_total} ta ijobiy reaksiya")
+        lines.append(f"\u2705 <b>Umumiy jami:</b> {grand_total} ta reaksiya")
+        lines.append(f"\U0001F3AF <b>Rejim:</b> {get_mode_label()}")
         return "\n".join(lines)
 
 
 def get_admin_stats() -> str:
     today = today_uz()
+    total_bots = 1 + len(extra_bots)
     with sqlite3.connect(DB_PATH, timeout=15) as conn:
         users_cnt = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         chats_cnt = conn.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
@@ -290,7 +357,8 @@ def get_admin_stats() -> str:
         f"\U0001F4E2 Ulangan kanal/guruhlar: <b>{chats_cnt}</b> ta\n"
         f"\U0001F525 Bugungi reaksiyalar: <b>{today_reacts}</b> ta\n"
         f"\U0001F3C6 Jami reaksiyalar: <b>{total_reacts}</b> ta\n"
-        f"\U0001F916 Faol botlar (yagona tizim): <b>{1 + len(extra_bots)}</b> ta\n\n"
+        f"\U0001F916 Faol botlar: <b>{total_bots}</b> ta (har biri {DAILY_LIMIT_PER_BOT} ta/kun)\n"
+        f"\U0001F3AF Reaksiya rejimi: <b>{get_mode_label()}</b>\n\n"
         f"\U0001F510 Majburiy obuna: <b>{sub_status}</b>\n"
         f"\U0001F4CC Kanal: <code>{channel_id}</code>"
     )
@@ -310,13 +378,13 @@ def main_menu_keyboard(bot_username: str) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(
                 text="\u2795 Asosiy botni kanalga qo'shish",
-                url=f"https://t.me/{bot_username}?startchannel=true&admin=post_messages+delete_messages",
+                url=f"https://t.me/{bot_username}?startchannel&admin=post_messages+delete_messages",
             )
         ],
         [
             InlineKeyboardButton(
                 text="\u2795 Asosiy botni guruhga qo'shish",
-                url=f"https://t.me/{bot_username}?startgroup=true&admin=delete_messages",
+                url=f"https://t.me/{bot_username}?startgroup&admin=delete_messages",
             )
         ],
     ]
@@ -338,15 +406,16 @@ def main_menu_keyboard(bot_username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def all_bots_connect_keyboard(target: str) -> InlineKeyboardMarkup:
+def all_bots_connect_keyboard(target: str, usernames: list[str] | None = None) -> InlineKeyboardMarkup:
+    bot_list = usernames if usernames is not None else all_bot_usernames
     rows = []
-    for idx, uname in enumerate(all_bot_usernames, 1):
+    for idx, uname in enumerate(bot_list, 1):
         if target == "channel":
-            url = f"https://t.me/{uname}?startchannel=true&admin=post_messages+delete_messages"
-            label = f"{idx}/{len(all_bot_usernames)} - @{uname} (Kanal)"
+            url = f"https://t.me/{uname}?startchannel&admin=post_messages+delete_messages"
+            label = f"{idx}/{len(bot_list)} - @{uname} (Kanalga qo'shish)"
         else:
-            url = f"https://t.me/{uname}?startgroup=true&admin=delete_messages"
-            label = f"{idx}/{len(all_bot_usernames)} - @{uname} (Guruh)"
+            url = f"https://t.me/{uname}?startgroup&admin=delete_messages"
+            label = f"{idx}/{len(bot_list)} - @{uname} (Guruhga qo'shish)"
         rows.append([InlineKeyboardButton(text=label, url=url)])
     rows.append([InlineKeyboardButton(text="\u2B05\uFE0F Orqaga", callback_data="back_main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -357,11 +426,22 @@ def admin_keyboard() -> InlineKeyboardMarkup:
     toggle_text = "\U0001F513 Majburiy obunani o'chirish" if sub_on else "\U0001F510 Majburiy obunani yoqish"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="\U0001F4CA Statistika", callback_data="adm_stats")],
+        [InlineKeyboardButton(text="\U0001F3AF Reaksiya rejimini tanlash", callback_data="adm_mode_menu")],
         [InlineKeyboardButton(text="\U0001F4E2 Xabar tarqatish", callback_data="adm_broadcast")],
         [InlineKeyboardButton(text="\U0001F517 Majburiy kanalni o'zgartirish", callback_data="adm_set_channel")],
         [InlineKeyboardButton(text=toggle_text, callback_data="adm_toggle_sub")],
         [InlineKeyboardButton(text="\U0001F4CB Ulangan chatlar", callback_data="adm_chats")],
     ])
+
+
+def mode_keyboard() -> InlineKeyboardMarkup:
+    current = get_setting("reaction_mode", "fixed:\U0001F44D")
+    rows = []
+    for key, (m_val, label) in MODE_MAP.items():
+        mark = "\u2705 " if m_val == current else ""
+        rows.append([InlineKeyboardButton(text=f"{mark}{label}", callback_data=f"adm_setmode_{key}")])
+    rows.append([InlineKeyboardButton(text="\u2B05\uFE0F Orqaga", callback_data="adm_cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def cancel_keyboard(cb_data: str = "adm_cancel") -> InlineKeyboardMarkup:
@@ -393,18 +473,40 @@ async def _single_react(bot_instance: Bot, chat_id: int, message_id: int, emoji:
             message_id=message_id,
             reaction=[ReactionTypeEmoji(emoji=emoji)],
         )
-        log_reaction(chat_id, message_id, emoji)
+        log_reaction(chat_id, message_id, emoji, bot_instance.id)
     except Exception as e:
         logging.debug(f"Reaksiya bosilmadi (bot={bot_instance.id}, {chat_id}/{message_id}): {e}")
 
 
 async def react_to_message(main_bot: Bot, chat_id: int, message_id: int):
-    all_bots = [main_bot, *extra_bots]
-    chosen_emojis = random.sample(POSITIVE_EMOJIS, k=min(len(all_bots), len(POSITIVE_EMOJIS)))
-    await asyncio.gather(
-        *(_single_react(b, chat_id, message_id, em) for b, em in zip(all_bots, chosen_emojis)),
-        return_exceptions=True,
-    )
+    async with get_chat_lock(chat_id):
+        all_bots = [main_bot, *extra_bots]
+        eligible_bots = [
+            b for b in all_bots
+            if get_bot_daily_count(chat_id, b.id) < DAILY_LIMIT_PER_BOT
+        ]
+        if not eligible_bots:
+            return
+
+        mode = get_setting("reaction_mode", "fixed:\U0001F44D")
+        if mode.startswith("fixed:"):
+            em = mode.split(":", 1)[1]
+            chosen_emojis = [em] * len(eligible_bots)
+        elif mode == "same_random":
+            em = random.choice(POSITIVE_EMOJIS)
+            chosen_emojis = [em] * len(eligible_bots)
+        else:
+            if len(eligible_bots) <= len(POSITIVE_EMOJIS):
+                chosen_emojis = random.sample(POSITIVE_EMOJIS, k=len(eligible_bots))
+            else:
+                chosen_emojis = random.sample(POSITIVE_EMOJIS, k=len(POSITIVE_EMOJIS)) + random.choices(
+                    POSITIVE_EMOJIS, k=len(eligible_bots) - len(POSITIVE_EMOJIS)
+                )
+
+        await asyncio.gather(
+            *(_single_react(b, chat_id, message_id, em) for b, em in zip(eligible_bots, chosen_emojis)),
+            return_exceptions=True,
+        )
 
 
 async def process_previous_messages(bot: Bot, chat_id: int, latest_msg_id: int):
@@ -439,9 +541,10 @@ async def cmd_start(message: Message, bot: Bot, state: FSMContext):
     await message.answer(
         "\u2705 Xush kelibsiz!\n\n"
         f"Tizimda <b>{total_bots} ta bot</b> yagona boshqaruvda ulangan:\n"
-        "- Oldingi <b>15 ta xabarga</b> avtomatik ijobiy reaksiyalar bosiladi.\n"
-        "- Keyingi barcha yangi xabarlarga bir vaqtda <b>10 xil ijobiy reaksiya</b> qo'yiladi.\n"
-        "- Har kuni soat 21:00 da <b>kunlik hisobot</b> kelib turadi.",
+        f"- Joriy rejim: <b>{get_mode_label()}</b>\n"
+        f"- Oldingi <b>{HISTORY_COUNT} ta xabarga</b> avtomatik reaksiya bosiladi.\n"
+        f"- Har bir bot kuniga <b>{DAILY_LIMIT_PER_BOT} tadan</b> reaksiya bosadi (00:00 da yangilanadi).\n"
+        "- Har kuni soat 21:00 da <b>kunlik hisobot</b> keladi.",
         parse_mode="HTML",
         reply_markup=main_menu_keyboard(me.username),
     )
@@ -475,7 +578,7 @@ async def cb_back_main(callback: CallbackQuery, bot: Bot, state: FSMContext):
 async def cb_sync_old_chat(callback: CallbackQuery, state: FSMContext):
     await state.set_state(UserStates.waiting_sync_chat)
     await callback.message.edit_text(
-        "\U0001F504 <b>Avval qo'shilgan kanal yoki guruhni tiklash</b>\n\n"
+        "\U0001F504 <b>Avval qo'shilgan kanal yoki guruhni tiklash va tekshirish</b>\n\n"
         "Bot admin qilingan kanalingizdan istalgan <b>1 ta postni shu yerga Forward (uzatish)</b> qiling "
         "yoki kanal/guruh <code>@username</code> ini yuboring:",
         parse_mode="HTML",
@@ -520,11 +623,11 @@ async def process_sync_chat(message: Message, bot: Bot, state: FSMContext):
         me = await bot.get_me()
         member = await bot.get_chat_member(target_chat.id, me.id)
         if member.status not in ("administrator", "member", "creator"):
-            await message.answer("\u274C Bot hali bu kanal/guruhga qo'shilmagan!")
+            await message.answer("\u274C Asosiy bot hali bu kanal/guruhga qo'shilmagan!")
             return
     except Exception:
         await message.answer(
-            "\u274C Bot bu kanalda admin emas. Avval botni kanalga admin qilib qo'shing.",
+            "\u274C Asosiy bot bu kanalda admin emas. Avval asosiy botni kanalga admin qilib qo'shing.",
             reply_markup=cancel_keyboard("back_main"),
         )
         return
@@ -532,13 +635,27 @@ async def process_sync_chat(message: Message, bot: Bot, state: FSMContext):
     save_chat(target_chat.id, message.from_user.id, target_chat.title or "Nomsiz", target_chat.type)
     await state.clear()
 
-    me = await bot.get_me()
-    await message.answer(
-        f"\u2705 <b>{target_chat.title}</b> muvaffaqiyatli tiklandi!\n"
-        f"Oldingi {HISTORY_COUNT} ta xabarga reaksiyalar bosilmoqda va endi hisobotda ko'rinadi.",
-        parse_mode="HTML",
-        reply_markup=main_menu_keyboard(me.username),
+    connected, missing = await check_connected_bots(bot, target_chat.id, target_chat.type)
+    total = len(connected) + len(missing)
+
+    status_text = (
+        f"\u2705 <b>{target_chat.title}</b> muvaffaqiyatli ulandi!\n"
+        f"\U0001F916 Bu chatda ulangan botlar: <b>{len(connected)} / {total}</b> ta.\n"
     )
+    if missing:
+        missing_list = "\n".join(f"• <code>@{u}</code>" for u in missing)
+        status_text += (
+            f"\n\u26A0\uFE0F <b>Hali qo'shilmagan {len(missing)} ta bot:</b>\n{missing_list}\n\n"
+            "Pastdagi tugmalar orqali qolgan botlarni ham qo'shing:"
+        )
+        target_kind = "channel" if target_chat.type == "channel" else "group"
+        kb = all_bots_connect_keyboard(target_kind, usernames=missing)
+    else:
+        status_text += f"\n\U0001F525 Barcha {total} ta bot tayyor! Oldingi {HISTORY_COUNT} ta xabarga reaksiyalar bosilmoqda."
+        me = await bot.get_me()
+        kb = main_menu_keyboard(me.username)
+
+    await message.answer(status_text, parse_mode="HTML", reply_markup=kb)
 
     if forwarded_msg_id:
         asyncio.create_task(process_previous_messages(bot, target_chat.id, forwarded_msg_id + 1))
@@ -556,9 +673,12 @@ async def process_sync_chat(message: Message, bot: Bot, state: FSMContext):
 async def cb_connect_all(callback: CallbackQuery):
     target = "channel" if callback.data == "connect_all_channel" else "group"
     place = "kanalingizga (admin qilib)" if target == "channel" else "guruhingizga (admin qilib)"
+    copy_list = "\n".join(f"{i}. <code>@{u}</code>" for i, u in enumerate(all_bot_usernames, 1))
     await callback.message.edit_text(
-        f"\U0001F916 Bitta postga <b>{len(all_bot_usernames)} ta</b> har xil reaksiya tushishi uchun "
-        f"quyidagi botlarni ketma-ket {place} qo'shing:",
+        f"\U0001F916 Bitta postga birdaniga <b>{len(all_bot_usernames)} ta</b> reaksiya tushishi uchun "
+        f"pastdagi tugmalar orqali botlarni ketma-ket {place} qo'shing:\n\n"
+        f"<b>Qo'lda qo'shish uchun ro'yxat (bosib nusxalang):</b>\n{copy_list}\n\n"
+        "<i>Eslatma: Telegram faqat sizda 'Admin qo'shish' huquqi bor kanallarni ko'rsatadi.</i>",
         parse_mode="HTML",
         reply_markup=all_bots_connect_keyboard(target),
     )
@@ -598,7 +718,7 @@ async def cmd_admin(message: Message, state: FSMContext):
 async def cb_adm_cancel(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text(
-        "\U0001F6E0 <b>Admin panel</b>\nAmal bekor qilindi.",
+        "\U0001F6E0 <b>Admin panel</b>\nKerakli bo'limni tanlang:",
         parse_mode="HTML",
         reply_markup=admin_keyboard(),
     )
@@ -609,6 +729,32 @@ async def cb_adm_cancel(callback: CallbackQuery, state: FSMContext):
 async def cb_adm_stats(callback: CallbackQuery):
     await callback.message.edit_text(get_admin_stats(), parse_mode="HTML", reply_markup=admin_keyboard())
     await callback.answer()
+
+
+@router.callback_query(F.data == "adm_mode_menu", IsAdmin())
+async def cb_adm_mode_menu(callback: CallbackQuery):
+    await callback.message.edit_text(
+        f"\U0001F3AF <b>Reaksiya rejimini tanlang</b>\n\nHozirgi rejim: <b>{get_mode_label()}</b>",
+        parse_mode="HTML",
+        reply_markup=mode_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("adm_setmode_"), IsAdmin())
+async def cb_adm_setmode(callback: CallbackQuery):
+    key = callback.data.replace("adm_setmode_", "", 1)
+    if key in MODE_MAP:
+        m_val, label = MODE_MAP[key]
+        set_setting("reaction_mode", m_val)
+        await callback.answer(f"Tanlandi: {label}", show_alert=True)
+        await callback.message.edit_text(
+            f"\U0001F3AF <b>Reaksiya rejimini tanlang</b>\n\nHozirgi rejim: <b>{label}</b>",
+            parse_mode="HTML",
+            reply_markup=mode_keyboard(),
+        )
+    else:
+        await callback.answer()
 
 
 @router.callback_query(F.data == "adm_toggle_sub", IsAdmin())
@@ -726,13 +872,22 @@ async def on_bot_added(event: ChatMemberUpdated, bot: Bot):
     owner_id = event.from_user.id
     save_chat(chat.id, owner_id, chat.title or "Nomsiz", chat.type)
 
+    connected, missing = await check_connected_bots(bot, chat.id, chat.type)
+    total = len(connected) + len(missing)
+
+    msg_text = (
+        f"\u2705 Bot <b>{chat.title}</b> ga ulandi!\n"
+        f"\U0001F916 Ulangan botlar: <b>{len(connected)} / {total}</b> ta.\n"
+        f"Oldingi {HISTORY_COUNT} ta xabarga reaksiyalar bosish boshlandi..."
+    )
+    kb = None
+    if missing:
+        target_kind = "channel" if chat.type == "channel" else "group"
+        msg_text += f"\n\n\u26A0\uFE0F 10 ta reaksiya tushishi uchun qolgan <b>{len(missing)} ta</b> botni ham qo'shing:"
+        kb = all_bots_connect_keyboard(target_kind, usernames=missing)
+
     try:
-        await bot.send_message(
-            owner_id,
-            f"\u2705 Bot <b>{chat.title}</b> ga ulandi!\n"
-            f"Oldingi {HISTORY_COUNT} ta xabarga ijobiy reaksiyalar bosish boshlandi...",
-            parse_mode="HTML",
-        )
+        await bot.send_message(owner_id, msg_text, parse_mode="HTML", reply_markup=kb)
     except Exception:
         pass
 
@@ -803,12 +958,13 @@ async def start_health_server():
 
 
 async def main():
-    global extra_bots, all_bot_usernames
+    global extra_bots, all_bot_usernames, bot_username_by_id
     init_db()
 
     bot = Bot(token=BOT_TOKEN)
     main_me = await bot.get_me()
     all_bot_usernames = [main_me.username]
+    bot_username_by_id = {bot.id: main_me.username}
 
     extra_bots = []
     for t in EXTRA_BOT_TOKENS:
@@ -817,11 +973,12 @@ async def main():
             me = await eb.get_me()
             extra_bots.append(eb)
             all_bot_usernames.append(me.username)
+            bot_username_by_id[eb.id] = me.username
         except Exception as e:
             logging.warning(f"Qo'shimcha bot tokenida xatolik: {e}")
             await eb.session.close()
 
-    logging.info(f"Yagona tizim tayyor: jami {1 + len(extra_bots)} ta bot ulandi ({', '.join('@' + u for u in all_bot_usernames)})")
+    logging.info(f"Yagona tizim tayyor: {1 + len(extra_bots)} ta bot | Rejim: {get_mode_label()}")
 
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
